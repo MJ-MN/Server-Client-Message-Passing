@@ -1,10 +1,10 @@
-#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -13,214 +13,219 @@
 #include "queue.h"
 #include "server.h"
 
+pthread_mutex_t client_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 static char term_buf[MAX_SIZE_OF_BUF] = {0};
 
 int main(int argc, const char *argv[]) {
     char log[MAX_SIZE_OF_LOG];
     int len;
-    disable_echo();
-    if (argc != 2) {
-        len = sprintf(log, "Usage: ./bin/server.out <socket_path>\n");
+    if (argc < 2) {
+        len = sprintf(log, "Usage: ./bin/server.out <port>\n");
         print_error(log, len); 
         close_endpoint(EXIT_FAILURE);
     }
-    unlink(argv[1]);
-    int server_fd = setup_server(argv[1]);
-    int epoll_fd = init_epoll(server_fd);
-    struct epoll_event events[MAX_NUM_OF_EVENTS];
+    int port = atoi(argv[1]);
+    int server_fd = setup_server(port);
     client_t *client_list = NULL;
     queue_t queue;
     queue_init(&queue);
+    server_struct_t server_struct = {
+        .client_list = &client_list,
+        .queue = &queue,
+        .server_fd = server_fd,
+        .client_fd = -1
+    };
+    pthread_t worker_thread;
+    pthread_create(&worker_thread, NULL, process_requests, &queue);
+    pthread_detach(worker_thread);
+    pthread_t stdin_thread;
+    pthread_create(&stdin_thread, NULL, process_stdin_fd, &server_struct);
+    pthread_detach(stdin_thread);
     len = sprintf(log, "Server is running...\n");
     print_log(log, len);
-    echo_stdin("", 0);
+    write(STDOUT_FILENO, "<< ", 3);
     while (1) {
-        monitor_events(&queue, &client_list, server_fd, epoll_fd, events);
-        process_requests(&queue);
+        process_server_fd(&server_struct);
+        write(STDOUT_FILENO, "<< ", 3);
     }
-    free_mem(&client_list);
+    pthread_mutex_lock(&queue_mutex);
+    queue.destroy(&queue);
+    pthread_mutex_unlock(&queue_mutex);
+    free_mem(&server_struct);
     close(server_fd);
-    close(epoll_fd);
     close_endpoint(EXIT_SUCCESS);
 }
 
-int setup_server(const char *sock_path) {
-    int server_fd = create_unix_socket();
-    bind_socket(server_fd, sock_path);
-    listen_socket(server_fd);
+int setup_server(int port) {
+    int server_fd = create_tcp_socket();
+    bind_tcp_port(server_fd, port);
+    listen_port(server_fd);
     char log[MAX_SIZE_OF_LOG];
     int len = sprintf(log, "Server created successfully!\n");
     print_success(log, len);
     return server_fd;
 }
 
-int create_unix_socket() {
+int create_tcp_socket() {
     char log[MAX_SIZE_OF_LOG];
-    int len = sprintf(log, "Creating UNIX socket...\n");
+    int len = sprintf(log, "Creating TCP socket...\n");
     print_log(log, len);
-    int server_fd = socket(AF_UNIX, SOCK_STREAM, PF_UNSPEC);
+    int server_fd = socket(AF_INET, SOCK_STREAM, PF_UNSPEC);
     if (server_fd < 0) {
         len = sprintf(log, "Socket creation failed!\n");
         print_error(log, len);
         close_endpoint(EXIT_FAILURE);
     }
+    int enable = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(int));
     return server_fd;
 }
 
-void bind_socket(int server_fd, const char *sock_path) {
+void bind_tcp_port(int server_fd, int port) {
     char log[MAX_SIZE_OF_LOG];
-    int len = sprintf(log, "Binding to socket %s...\n", sock_path);
+    int len = sprintf(log, "Binding to port %d...\n", port);
     print_log(log, len);
-    struct sockaddr_un socket_addr = {0};
-    socket_addr.sun_family = AF_UNIX;
-    strncpy(socket_addr.sun_path, sock_path, strlen(sock_path));
+    struct sockaddr_in socket_addr = {0};
+    socket_addr.sin_family = AF_INET;
+    socket_addr.sin_addr.s_addr = INADDR_ANY;
+    socket_addr.sin_port = htons(port);
     if (bind(server_fd, (struct sockaddr *)&socket_addr,
              sizeof(struct sockaddr)) < 0) {
-        len = sprintf(log, "Socket binding failed!\n");
+        len = sprintf(log, "Port binding failed!\n");
         print_error(log, len);
         close(server_fd);
         close_endpoint(EXIT_FAILURE);
     }
 }
 
-void listen_socket(int server_fd) {
+void listen_port(int server_fd) {
     char log[MAX_SIZE_OF_LOG];
-    int len = sprintf(log, "Preparing to listen to the socket...\n");
+    int len = sprintf(log, "Preparing to listen to port...\n");
     print_log(log, len);
     if (listen(server_fd, MAX_LEN_OF_QUEUE) < 0) {
-        len = sprintf(log, "Socket listening failed!\n");
+        len = sprintf(log, "Port listening failed!\n");
         print_error(log, len);
         close(server_fd);
         close_endpoint(EXIT_FAILURE);
     }
 }
 
-void monitor_events(queue_t *queue, client_t **c_list, int server_fd,
-                    int epoll_fd, struct epoll_event *events) {
-    int num_of_fds = epoll_wait(epoll_fd, events, MAX_NUM_OF_EVENTS, -1);
-    if (num_of_fds < 0) {
-        char log[MAX_SIZE_OF_LOG];
-        int len = sprintf(log, "Waiting for events failed!\n");
-        print_error(log, len);
-        free_mem(c_list);
-        close(server_fd);
-        close(epoll_fd);
-        close_endpoint(EXIT_FAILURE);
-    }
-    for (int i = 0; i < num_of_fds; ++i) {
-        process_ready_events(&events[i], queue, c_list, server_fd, epoll_fd);
-    }
-}
-
-void process_ready_events(struct epoll_event *event, queue_t *queue,
-                          client_t **c_list, int server_fd, int epoll_fd) {
-    if ((event->events & EPOLLERR ||
-         event->events & EPOLLHUP) &&
-        !(event->events & EPOLLIN)) {
-        char log[MAX_SIZE_OF_LOG];
-        int len = sprintf(log, "Event with errors!\n");
-        print_error(log, len);
-        close(event->data.fd);
-        return;
-    }
-    if (event->data.fd == STDIN_FILENO) {
-        process_stdin_fd(term_buf);
-    } else if (event->data.fd == server_fd) {
-        process_server_fd(c_list, server_fd, epoll_fd);
-    } else {
-        process_client_fd(queue, c_list, event->data.fd);
-    }
-    int len = strlen(term_buf);
-    echo_stdin(term_buf, len);
-    process_stdin(term_buf, len, server_fd, epoll_fd, c_list);
-}
-
-void process_server_fd(client_t **c_list, int server_fd, int epoll_fd) {
-    struct sockaddr socket_addr;
-    socklen_t socket_len = sizeof(struct sockaddr);
-    int client_fd = 0;
+void *process_requests(void *arg) {
+    queue_t *queue = (queue_t *)arg;
+    request_t *request = NULL;
     while (1) {
-        client_fd = accept(server_fd, &socket_addr, &socket_len);
-        if (process_new_client(c_list, client_fd, epoll_fd) != RET_OK) {
-            break;
+        pthread_mutex_lock(&queue_mutex);
+        while (!queue->empty(queue)) {
+            request = queue->front(queue);
+            process_request(request);
+            queue->free_element(request);
+            queue->pop(queue);
         }
-    }
-}
-
-int process_new_client(client_t **c_list, int client_fd, int epoll_fd) {
-    char log[MAX_SIZE_OF_LOG];
-    int len;
-    if (client_fd < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return RET_ERR;
-        }
-        len = sprintf(log, "Accepting client failed!\n");
-        print_error(log, len);
-        return RET_ERR;
-    }
-    set_noncblocking(client_fd);
-    add_new_event(epoll_fd, client_fd);
-    add_new_client(c_list, client_fd);
-    len = sprintf(log, "New client was connected fd: %d!\n", client_fd);
-    print_info(log, len);
-    return RET_OK;
-}
-
-void add_new_client(client_t **c_list, int client_fd) {
-    client_t *new_client = malloc(sizeof(client_t));
-    memset(new_client, 0, sizeof(client_t));
-    new_client->fd = client_fd;
-    new_client->next = *c_list;
-    *c_list = new_client;
-}
-
-void process_client_fd(queue_t *queue, client_t **c_list, int fd) {
-    char rbuf[MAX_SIZE_OF_BUF];
-    int rlen = 0;
-    while (1) {
-        rlen = recv(fd, rbuf, MAX_SIZE_OF_BUF, 0);
-        if (process_received_buf(rbuf, rlen, fd) != RET_OK) {
-            break;
-        }
-        if (process_buf(queue, c_list, fd, rbuf, rlen) != RET_OK) {
-            break;
-        }
-    }
-}
-
-client_t *find_client_by_fd(client_t *c_list, int client_fd) {
-    while (c_list != NULL) {
-        if (c_list->fd == client_fd) {
-            return c_list;
-        }
-        c_list = c_list->next;
+        pthread_mutex_unlock(&queue_mutex);
     }
     return NULL;
 }
 
-int process_buf(queue_t *queue, client_t **c_list, int fd,
-                const char *rbuf, int rlen) {
-    int ret_val = RET_OK;
-    if (rlen == 0) {
-        remove_client(c_list, fd);
-        ret_val = RET_ERR;
-    } else {
-        static char packet_buf[MAX_SIZE_OF_BUF] = {0};
-        static int rlen_index = 0;
-        memcpy(&packet_buf[rlen_index], rbuf, rlen);
-        rlen_index += rlen;
-        int packet_len = (unsigned char)packet_buf[1];
-        packet_len = (packet_len << 8) + (unsigned char)packet_buf[0];
-        if (packet_len == rlen_index) {
-            packet_buf[packet_len] = '\0';
-            request_t request = {0};
-            request.fd = fd;
-            memcpy(request.req_str, packet_buf, packet_len);
-            queue->push(queue, &request);
-            rlen_index = 0;
+void *process_stdin_fd(void *arg) {
+    server_struct_t *server_struct = (server_struct_t *)arg;
+    char ch;
+    int rlen = 0;
+    while (1) {
+        read(STDIN_FILENO, &ch, 1);
+        if (ch == DEL_CHAR) {
+            rlen = (rlen > 0) ? rlen - 1 : 0;
+        } else if (ch == '\n') {
+            term_buf[rlen++] = ch;
+            term_buf[rlen] = '\0';
+            process_stdin(term_buf, rlen, server_struct);
+            rlen = 0;
+        } else {
+            term_buf[rlen++] = ch;
         }
     }
-    return ret_val;
+    return NULL;
+}
+
+void process_server_fd(server_struct_t *server_struct) {
+    int client_fd = accept_client(server_struct);
+    server_struct_t *server_c_struct = malloc(sizeof(server_struct_t));
+    pthread_mutex_lock(&client_list_mutex);
+    server_c_struct->client_list = server_struct->client_list;
+    pthread_mutex_unlock(&client_list_mutex);
+    server_c_struct->queue = server_struct->queue;
+    server_c_struct->client_fd = client_fd;
+    pthread_t tid;
+    pthread_create(&tid, NULL, process_client_fd, server_c_struct);
+    pthread_detach(tid);
+}
+
+int accept_client(server_struct_t *server_struct) {
+    char log[MAX_SIZE_OF_LOG];
+    int len;
+    struct sockaddr_in socket_addr;
+    socklen_t socket_len = sizeof(struct sockaddr);
+    int client_fd = accept(server_struct->server_fd,
+                           (struct sockaddr *)&socket_addr, &socket_len);
+    if (client_fd < 0) {
+        len = sprintf(log, "Accepting client failed!\n");
+        print_error(log, len);
+    }
+    len = sprintf(log, "New client was connected fd: %d!\n", client_fd);
+    print_info(log, len);
+    add_new_client(server_struct, client_fd);
+    return client_fd;
+}
+
+void add_new_client(server_struct_t *server_struct, int client_fd) {
+    client_t *new_client = malloc(sizeof(client_t));
+    memset(new_client, 0, sizeof(client_t));
+    new_client->fd = client_fd;
+    pthread_mutex_lock(&client_list_mutex);
+    new_client->next = *server_struct->client_list;
+    *server_struct->client_list = new_client;
+    pthread_mutex_unlock(&client_list_mutex);
+}
+
+void *process_client_fd(void *arg) {
+    server_struct_t *server_c_struct = (server_struct_t *)arg;
+    char buf[MAX_SIZE_OF_BUF];
+    int len = 0;
+    while (1) {
+        len = receive_buf(buf, server_c_struct->client_fd);
+        if (len == 0) {
+            remove_client(server_c_struct);
+            write(STDOUT_FILENO, "<< ", 3);
+            break;
+        } else if (len > 0) {
+            buf[len] = '\0';
+            process_msg(server_c_struct, buf, len);
+            write(STDOUT_FILENO, "<< ", 3);
+        }
+    }
+    free(server_c_struct);
+    return NULL;
+}
+
+void process_msg(server_struct_t *server_c_struct, const char *rbuf, int rlen) {
+    static __thread char packet_buf[MAX_SIZE_OF_BUF] = {0};
+    static __thread int rlen_index = 0;
+    memcpy(&packet_buf[rlen_index], rbuf, rlen);
+    rlen_index += rlen;
+    int packet_len = (unsigned char)packet_buf[1];
+    packet_len = (packet_len << 8) + (unsigned char)packet_buf[0];
+    if (packet_len == rlen_index) {
+        packet_buf[packet_len] = '\0';
+        request_t *request = malloc(sizeof(request_t));
+        request->req_str = malloc(packet_len);
+        memcpy(request->req_str, packet_buf, packet_len);
+        request->fd = server_c_struct->client_fd;
+        pthread_mutex_lock(&queue_mutex);
+        server_c_struct->queue->push(server_c_struct->queue, request);
+        pthread_mutex_unlock(&queue_mutex);
+        rlen_index = 0;
+    }
 }
 
 void process_request(request_t *req) {
@@ -358,57 +363,54 @@ void send_packet(int status, int fd) {
     send_buf(tbuf, tlen + RESP_LEN_SIZE, fd);
 }
 
-void remove_client(client_t **c_list, int fd) {
+void remove_client(server_struct_t *server_c_struct) {
     char log[MAX_SIZE_OF_LOG];
     int len = sprintf(log, "Client connection was closed fd: %d!\n",
-                      fd);
+                      server_c_struct->client_fd);
     print_info(log, len);
-    close(fd);
-    remove_node(c_list, fd);
+    close(server_c_struct->client_fd);
+    remove_node(server_c_struct);
 }
 
-void remove_node(client_t **list, int fd) {
-    client_t *curr_node = *list;
-    if (curr_node->fd == fd) {
-        *list = curr_node->next;
-        free(curr_node);
-        return;
-    }
+void remove_node(server_struct_t *server_c_struct) {
+    pthread_mutex_lock(&client_list_mutex);
+    client_t *curr_node = *server_c_struct->client_list;
     client_t *perv = NULL;
     while (curr_node != NULL) {
-        if (curr_node->fd == fd) {
-            perv->next = curr_node->next;
+        if (curr_node->fd == server_c_struct->client_fd) {
+            if (perv == NULL) {
+                *server_c_struct->client_list = curr_node->next;
+            } else {
+                perv->next = curr_node->next;
+            }
             free(curr_node);
-            return;
+            break;
         }
         perv = curr_node;
         curr_node = curr_node->next;
     }
+    pthread_mutex_unlock(&client_list_mutex);
 }
 
-void process_requests(queue_t *queue) {
-    while (!queue->empty(queue)) {
-        process_request(queue->front(queue));
-        queue->pop(queue);
-    }
-}
-
-void free_mem(client_t **c_list) {
+void free_mem(server_struct_t *server_struct) {
     client_t *c_next = NULL;
-    while (*c_list != NULL) {
-        c_next = (*c_list)->next;
-        close((*c_list)->fd);
-        free(*c_list);
-        *c_list = c_next;
+    pthread_mutex_lock(&client_list_mutex);
+    while (*server_struct->client_list != NULL) {
+        c_next = (*server_struct->client_list)->next;
+        close((*server_struct->client_list)->fd);
+        free(*server_struct->client_list);
+        *server_struct->client_list = c_next;
     }
+    pthread_mutex_unlock(&client_list_mutex);
 }
 
-void process_stdin(char *buf, int len, int fd,
-                   int epoll_fd, client_t **c_list) {
+void process_stdin(char *buf, int len, server_struct_t *server_struct) {
     if (strcmp(buf, "exit\n") == 0) {
-        free_mem(c_list);
-        close(fd);
-        close(epoll_fd);
+        pthread_mutex_lock(&queue_mutex);
+        server_struct->queue->destroy(server_struct->queue);
+        pthread_mutex_unlock(&queue_mutex);
+        free_mem(server_struct);
+        close(server_struct->server_fd);
         close_endpoint(EXIT_SUCCESS);
     } else if (len > 0 && buf[len - 1] == '\n') {
         write(STDOUT_FILENO, "<< ", 3);

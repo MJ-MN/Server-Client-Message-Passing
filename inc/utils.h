@@ -37,19 +37,12 @@ enum request_type {
     REQ_TYPE_CAT
 };
 
-typedef struct client_t {
-    struct client_t *next;
+typedef struct client {
+    struct client *next;
     int fd;
 } client_t;
 
-void enable_echo();
-void disable_echo();
-void set_noncblocking(int sock_fd);
-int init_epoll(int fd);
-int add_new_event(int epoll_fd, int fd);
-void process_stdin_fd(char *buf);
-int process_received_buf(const char *rbuf, int rlen, int fd);
+int receive_buf(char *rbuf, int fd);
 int send_buf(const char *buf, int slen, int fd);
-void echo_stdin(const char *buf, int len);
 void clear_line();
 void close_endpoint(int status);

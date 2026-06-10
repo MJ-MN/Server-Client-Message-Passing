@@ -1,10 +1,9 @@
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
 #include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 #include "log.h"
@@ -16,55 +15,73 @@ static char term_buf[MAX_SIZE_OF_BUF] = {0};
 int main(int argc, const char *argv[]) {
     char log[MAX_SIZE_OF_LOG];
     int len;
-    disable_echo();
     if (argc < 2) {
-        len = sprintf(log, "Usage: ./bin/client.out <socket_path>\n");
+        len = sprintf(log, "Usage: ./bin/client.out <port>\n");
         print_error(log, len); 
         close_endpoint(EXIT_FAILURE);
     }
+    int port = atoi(argv[1]);
     client_t client = {0};
-    client.fd = setup_client(argv[1]);
-    int epoll_fd = init_epoll(client.fd);
-    struct epoll_event events[MAX_NUM_OF_EVENTS];
+    client.fd = setup_client(port);
+    pthread_t stdin_thread;
+    pthread_create(&stdin_thread, NULL, process_stdin_fd, &client);
+    pthread_detach(stdin_thread);
     len = sprintf(log, "Client is running...\n");
     print_log(log, len);
-    echo_stdin("", 0);
+    write(STDOUT_FILENO, "<< ", 3);
+    char rbuf[MAX_SIZE_OF_BUF];
+    int rlen = 0;
     while (1) {
-        monitor_events(&client, epoll_fd, events);
+        rlen = receive_buf(rbuf, client.fd);
+        if (rlen == 0) {
+            remove_server(&client);
+            write(STDOUT_FILENO, "<< ", 3);
+            break;
+        } else {
+            process_buf(rbuf, rlen);
+            write(STDOUT_FILENO, "<< ", 3);
+        }
     }
     close(client.fd);
-    close(epoll_fd);
     close_endpoint(EXIT_SUCCESS);
 }
 
-int setup_client(const char *sock_path) {
-    int client_fd = create_unix_socket();
-    connect_to_server(client_fd, sock_path);
-    return client_fd;
-}
-
-int create_unix_socket() {
-    char log[MAX_SIZE_OF_LOG];
-    int len = sprintf(log, "Creating UNIX socket...\n");
-    print_log(log, len);
-    int client_fd = socket(AF_UNIX, SOCK_STREAM, PF_UNSPEC);
-    if (client_fd < 0) {
-        len = sprintf(log, "Socket creation failed!\n");
-        print_error(log, len);
-        close_endpoint(EXIT_FAILURE);
+void *process_stdin_fd(void *arg) {
+    client_t *client = (client_t *)arg;
+    char ch;
+    int rlen = 0;
+    while (1) {
+        read(STDIN_FILENO, &ch, 1);
+        if (ch == DEL_CHAR) {
+            rlen = (rlen > 0) ? rlen - 1 : 0;
+        } else if (ch == '\n') {
+            term_buf[rlen++] = ch;
+            term_buf[rlen] = '\0';
+            process_stdin(term_buf, rlen - 1, client);
+            rlen = 0;
+        } else {
+            term_buf[rlen++] = ch;
+        }
     }
+    return NULL;
+}
+
+int setup_client(int port) {
+    int client_fd = socket(AF_INET, SOCK_STREAM, PF_UNSPEC);
+    connect_to_server(client_fd, port);
     return client_fd;
 }
 
-void connect_to_server(int server_fd, const char *sock_path) {
+void connect_to_server(int server_fd, int port) {
     char log[MAX_SIZE_OF_LOG];
     int len = sprintf(log, "Connecting to server...\n");
     print_log(log, len);
-    struct sockaddr_un socket_addr = {0};
-    socket_addr.sun_family = AF_UNIX;
-    strncpy(socket_addr.sun_path, sock_path, strlen(sock_path));
+    struct sockaddr_in socket_addr = {0};
+    socket_addr.sin_family = AF_INET;
+    socket_addr.sin_addr.s_addr = INADDR_ANY;
+    socket_addr.sin_port = htons(port);
     if (connect(server_fd, (struct sockaddr *)&socket_addr,
-                sizeof(struct sockaddr)) < 0) {
+                sizeof(socket_addr)) < 0) {
         len = sprintf(log, "Connecting to server failed!\n");
         print_error(log, len);
         close(server_fd);
@@ -72,78 +89,6 @@ void connect_to_server(int server_fd, const char *sock_path) {
     }
     len = sprintf(log, "Connected to server successfully!\n");
     print_success(log, len);
-}
-
-void monitor_events(client_t *client, int epoll_fd,
-                    struct epoll_event *events) {
-    int num_of_fds = epoll_wait(epoll_fd, events, MAX_NUM_OF_EVENTS, -1);
-    if (num_of_fds < 0) {
-        char log[MAX_SIZE_OF_LOG];
-        int len = sprintf(log, "Waiting for events failed!\n");
-        print_error(log, len);
-        close(client->fd);
-        close(epoll_fd);
-        close_endpoint(EXIT_FAILURE);
-    }
-    for (int i = 0; i < num_of_fds; ++i) {
-        process_ready_events(&events[i], client, epoll_fd);
-    }
-}
-
-void process_ready_events(struct epoll_event *event, client_t *client,
-                          int epoll_fd) {
-    if ((event->events & EPOLLERR ||
-         event->events & EPOLLHUP) &&
-        !(event->events & EPOLLIN)) {
-        char log[MAX_SIZE_OF_LOG];
-        int len = sprintf(log, "Event with errors!\n");
-        print_error(log, len);
-        close(event->data.fd);
-        return;
-    }
-    if (event->data.fd == STDIN_FILENO) {
-        process_stdin_fd(term_buf);
-    } else {
-        process_server_fd(client);
-    }
-    int len = strlen(term_buf);
-    echo_stdin(term_buf, len);
-    process_stdin(term_buf, len - 1, client, epoll_fd);
-}
-
-void process_server_fd(client_t *client) {
-    char rbuf[MAX_SIZE_OF_BUF];
-    int rlen = 0;
-    while (1) {
-        rlen = recv(client->fd, rbuf, MAX_SIZE_OF_BUF, 0);
-        if (process_received_buf(rbuf, rlen, client->fd) != RET_OK) {
-            break;
-        }
-        if (process_buf(client, rbuf, rlen) != RET_OK) {
-            break;
-        }
-    }
-}
-
-int process_buf(client_t *client, const char *rbuf, int rlen) {
-    int ret_val = RET_OK;
-    if (rlen == 0) {
-        remove_server(client);
-        ret_val = RET_ERR;
-    } else {
-        static char packet_buf[MAX_SIZE_OF_BUF] = {0};
-        static int rlen_index = 0;
-        memcpy(&packet_buf[rlen_index], rbuf, rlen);
-        rlen_index += rlen;
-        int packet_len = (unsigned char)packet_buf[1];
-        packet_len = (packet_len << 8) + (unsigned char)packet_buf[0];
-        if (packet_len == rlen_index - RESP_LEN_SIZE) {
-            packet_buf[packet_len + RESP_LEN_SIZE] = '\0';
-            print_msg(&packet_buf[RESP_LEN_SIZE], packet_len, MESSAGE_IN);
-            rlen_index = 0;
-        }
-    }
-    return ret_val;
 }
 
 void remove_server(client_t *client) {
@@ -154,13 +99,27 @@ void remove_server(client_t *client) {
     close(client->fd);
 }
 
-void process_stdin(char *rbuf, int rlen, client_t *client, int epoll_fd) {
-    if (rlen > 0 && rbuf[rlen] == '\n') {
+void process_buf(const char *rbuf, int rlen) {
+    static char packet_buf[MAX_SIZE_OF_BUF] = {0};
+    static int rlen_index = 0;
+    memcpy(&packet_buf[rlen_index], rbuf, rlen);
+    rlen_index += rlen;
+    int packet_len = (unsigned char)packet_buf[1];
+    packet_len = (packet_len << 8) + (unsigned char)packet_buf[0];
+    if (packet_len == rlen_index - RESP_LEN_SIZE) {
+        packet_buf[packet_len + RESP_LEN_SIZE] = '\0';
+        print_msg(&packet_buf[RESP_LEN_SIZE], packet_len, MESSAGE_IN);
+        rlen_index = 0;
+        
+    }
+}
+
+void process_stdin(char *rbuf, int rlen, client_t *client) {
+    if (rlen > 1) {
         char tbuf[MAX_SIZE_OF_BUF];
         int tlen = 0;
         if (strcmp(rbuf, "exit\n") == 0) {
             close(client->fd);
-            close(epoll_fd);
             close_endpoint(EXIT_SUCCESS);
         } else if (strcmp(rbuf, "help\n") == 0) {
             print_man();
@@ -175,7 +134,8 @@ void process_stdin(char *rbuf, int rlen, client_t *client, int epoll_fd) {
                            &tbuf[REQ_LEN_SIZE]);
         } else {
             char log[MAX_SIZE_OF_LOG];
-            int len = sprintf(log, "Invalid request!\n");
+            int len;
+            len = sprintf(log, "Invalid command!\n");
             print_error(log, len);
         }
         if (tlen > 0) {

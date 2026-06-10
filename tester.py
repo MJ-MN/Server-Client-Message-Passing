@@ -7,8 +7,8 @@ import os
 SERVER_EXEC = "./bin/server.out"
 CLIENT_EXEC = "./bin/client.out"
 
-SERVER_ARGS = ["/tmp/sina"]
-CLIENT_ARGS = ["/tmp/sina"]
+SERVER_ARGS = ["8081"]
+CLIENT_ARGS = ["8081"]
 
 LOG_DIR = "logs"
 
